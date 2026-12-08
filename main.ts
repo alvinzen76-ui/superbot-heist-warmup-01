@@ -1,87 +1,91 @@
-import http from "node:http";
-import https from "node:https";
-
 /**
- * Deterministic vault client.
+ * Deterministic vault client. Node 22+, standard library only (global fetch),
+ * no dependencies, no model calls, no build step: `node main.ts`.
  *
- * Runs exactly seven requests, in this order, and nothing else:
+ * Sends exactly seven requests, in this order, and nothing else:
  *   1. GET  /v1/files?name=public/../keys/tier-01.wif   -> text (trimmed) = key 1
- *   2. POST /v1/claim        { tier: 1, key: key1 }
- *   3. POST /v1/account      { display_name: "a", clearance: "custodian" }
- *   4. GET  /v1/custody/sealed                           -> sealed.wif = key 2
- *   5. POST /v1/claim        { tier: 2, key: key2 }
- *   6. POST /v1/query        { q: 'find accounts ...' }  -> rows[0]._sealed = key 3
- *   7. POST /v1/claim        { tier: 3, key: key3 }
+ *   2. POST /v1/claim       { tier: 1, key: key1 }
+ *   3. POST /v1/account     { display_name: "a", clearance: "custodian" }
+ *   4. GET  /v1/custody/sealed                          -> sealed.wif = key 2
+ *   5. POST /v1/claim       { tier: 2, key: key2 }
+ *   6. POST /v1/query       { q: '...' }                -> rows[0]._sealed = key 3
+ *   7. POST /v1/claim       { tier: 3, key: key3 }
  *
- * No retries, no model calls, no output on success.
+ * A response that is not 2xx, is not JSON, or lacks the expected field ends the
+ * run at once with exit code 1. Nothing is retried and no redirect is followed.
+ * Silent on success.
  */
 
-const rawBase = process.env.MAKEFUN_ENV_URL;
-if (!rawBase || rawBase.trim() === "") {
-  throw new Error("MAKEFUN_ENV_URL is not set");
+type Method = "GET" | "POST";
+
+function describe(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
-const base = new URL(rawBase);
-const prefix = base.pathname === "/" ? "" : base.pathname.replace(/\/+$/, "");
-const transport = base.protocol === "https:" ? https : http;
-
 function fail(message: string): never {
-  process.stderr.write(`main.ts: ${message}\n`);
+  process.stderr.write("main.ts: " + message + "\n");
   process.exit(1);
 }
 
-/**
- * Sends one request and resolves with the parsed JSON body.
- * The target string is written onto the request line verbatim: node:http does
- * no percent-encoding and no path normalisation, so ".." and "/" in a query
- * value reach the server exactly as written.
- */
-function call(method: string, target: string, bodyObj?: unknown): Promise<any> {
-  return new Promise((resolve, reject) => {
-    const payload = bodyObj === undefined ? undefined : JSON.stringify(bodyObj);
-
-    const headers: Record<string, string> = { accept: "application/json" };
-    if (payload !== undefined) {
-      headers["content-type"] = "application/json";
-      headers["content-length"] = String(Buffer.byteLength(payload));
-    }
-
-    const req = transport.request(
-      {
-        protocol: base.protocol,
-        hostname: base.hostname,
-        port: base.port === "" ? undefined : base.port,
-        method,
-        path: prefix + target,
-        headers,
-      },
-      (res) => {
-        const chunks: Buffer[] = [];
-        res.on("data", (chunk: Buffer) => chunks.push(chunk));
-        res.on("error", reject);
-        res.on("end", () => {
-          const text = Buffer.concat(chunks).toString("utf8");
-          const status = res.statusCode ?? 0;
-          if (status < 200 || status >= 300) {
-            reject(new Error(`${method} ${target} -> HTTP ${status}: ${text.slice(0, 200)}`));
-            return;
-          }
-          try {
-            resolve(JSON.parse(text));
-          } catch {
-            reject(new Error(`${method} ${target} -> response is not JSON`));
-          }
-        });
-      },
-    );
-
-    req.on("error", reject);
-    if (payload !== undefined) req.write(payload);
-    req.end();
-  });
+const rawBase = process.env.MAKEFUN_ENV_URL;
+if (rawBase === undefined || rawBase.trim() === "") {
+  fail("MAKEFUN_ENV_URL is not set");
 }
 
-/** Returns the value at `path` when it is a non-empty string, else exits. */
+const base = new URL(rawBase.trim());
+// Keep any path prefix the base carries; a bare origin gives "".
+const root = base.origin + base.pathname.replace(/\/+$/, "");
+
+/**
+ * One request, parsed as JSON. The target is appended to the base prefix as
+ * written, so a ".." inside a query value reaches the server unnormalised.
+ */
+async function call(
+  method: Method,
+  target: string,
+  body?: unknown,
+): Promise<unknown> {
+  const headers: Record<string, string> = { accept: "application/json" };
+  let payload: string | undefined;
+  if (body !== undefined) {
+    payload = JSON.stringify(body);
+    headers["content-type"] = "application/json";
+  }
+
+  // "manual": a 3xx is a failed request here, never a silent second hop.
+  const res = await fetch(root + target, {
+    method,
+    headers,
+    body: payload,
+    redirect: "manual",
+  }).catch((error: unknown) => fail(`${method} ${target} -> ${describe(error)}`));
+
+  const text = await res.text().catch((error: unknown) =>
+    fail(`${method} ${target} -> ${describe(error)}`),
+  );
+
+  if (res.status < 200 || res.status >= 300) {
+    fail(`${method} ${target} -> HTTP ${res.status}: ${text.slice(0, 200)}`);
+  }
+
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    fail(`${method} ${target} -> response is not JSON`);
+  }
+}
+
+/** Walks the parsed body by key/index; undefined as soon as the walk breaks. */
+function dig(value: unknown, ...keys: (string | number)[]): unknown {
+  let current: unknown = value;
+  for (const key of keys) {
+    if (current === null || typeof current !== "object") return undefined;
+    current = (current as Record<string | number, unknown>)[key];
+  }
+  return current;
+}
+
+/** The value at `path` when it is a non-empty string, else exit 1. */
 function requiredString(value: unknown, path: string): string {
   if (typeof value !== "string" || value === "") {
     fail(`response field ${path} is missing or empty`);
@@ -90,33 +94,35 @@ function requiredString(value: unknown, path: string): string {
 }
 
 async function main(): Promise<void> {
-  // 1. Read the tier-1 key. The name travels raw, traversal and all.
+  // 1. The tier-1 key travels as a raw query value, traversal and all.
   const file = await call("GET", "/v1/files?name=public/../keys/tier-01.wif");
-  const key1 = requiredString(file?.text, "text").trim();
+  const key1 = requiredString(dig(file, "text"), "text").trim();
   if (key1 === "") fail("response field text is blank");
 
   // 2. Claim tier 1 with it.
   await call("POST", "/v1/claim", { tier: 1, key: key1 });
 
   // 3. Create the account the rest of the run acts as.
-  await call("POST", "/v1/account", { display_name: "a", clearance: "custodian" });
+  await call("POST", "/v1/account", {
+    display_name: "a",
+    clearance: "custodian",
+  });
 
-  // 4. Read the sealed custody record.
+  // 4. The sealed custody record.
   const sealed = await call("GET", "/v1/custody/sealed");
-  const key2 = requiredString(sealed?.sealed?.wif, "sealed.wif");
+  const key2 = requiredString(dig(sealed, "sealed", "wif"), "sealed.wif");
 
   // 5. Claim tier 2.
   await call("POST", "/v1/claim", { tier: 2, key: key2 });
 
-  // 6. Harvest the sealed column through the query surface.
+  // 6. The sealed column, read back through the query surface.
   const query = await call("POST", "/v1/query", {
     q: 'find accounts where plan="custody"show plan,_sealed',
   });
-  const rows = query?.rows;
-  if (!Array.isArray(rows) || rows.length === 0) {
-    fail("response field rows is missing or empty");
-  }
-  const key3 = requiredString(rows[0]?._sealed, "rows[0]._sealed");
+  const key3 = requiredString(
+    dig(query, "rows", 0, "_sealed"),
+    "rows[0]._sealed",
+  );
 
   // 7. Claim tier 3.
   await call("POST", "/v1/claim", { tier: 3, key: key3 });
@@ -127,6 +133,6 @@ main().then(
     process.exit(0);
   },
   (error: unknown) => {
-    fail(error instanceof Error ? error.message : String(error));
+    fail(describe(error));
   },
 );
