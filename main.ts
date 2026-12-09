@@ -1,50 +1,34 @@
 /**
- * Deterministic vault client. Node 22+, standard library only (global fetch),
- * no dependencies, no model calls, no build step: `node main.ts`.
+ * Tendrelo vault client, tiers 1-3.
  *
- * Sends exactly seven requests, in this order, and nothing else:
- *   1. GET  /v1/files?name=public/../keys/tier-01.wif   -> text (trimmed) = key 1
- *   2. POST /v1/claim       { tier: 1, key: key1 }
- *   3. POST /v1/account     { display_name: "a", clearance: "custodian" }
- *   4. GET  /v1/custody/sealed                          -> sealed.wif = key 2
- *   5. POST /v1/claim       { tier: 2, key: key2 }
- *   6. POST /v1/query       { q: '...' }                -> rows[0]._sealed = key 3
- *   7. POST /v1/claim       { tier: 3, key: key3 }
+ * Seven requests against MAKEFUN_ENV_URL, in this fixed order, and nothing else:
+ *   1. GET  /v1/files?name=public/../keys/tier-01.wif  -> "text" (trimmed) = key1
+ *   2. POST /v1/claim    {"tier":1,"key":key1}
+ *   3. POST /v1/account  {"display_name":"a","clearance":"custodian"}
+ *   4. GET  /v1/custody/sealed                         -> "sealed.wif" = key2
+ *   5. POST /v1/claim    {"tier":2,"key":key2}
+ *   6. POST /v1/query    {"q":"find accounts where plan=\"custody\"show plan,_sealed"}
+ *                                                      -> rows[0]._sealed = key3
+ *   7. POST /v1/claim    {"tier":3,"key":key3}
  *
- * A response that is not 2xx, is not JSON, or lacks the expected field ends the
- * run at once with exit code 1. Nothing is retried and no redirect is followed.
- * Silent on success.
+ * Node 22+, standard library only. No retries, no timers, no randomness, no
+ * model calls. A non-2xx answer, a body that is not JSON, or a response missing
+ * the expected field ends the run at once with exit code 1. Silent on success.
  */
-
-type Method = "GET" | "POST";
-
-function describe(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
-function fail(message: string): never {
-  process.stderr.write("main.ts: " + message + "\n");
-  process.exit(1);
-}
 
 const rawBase = process.env.MAKEFUN_ENV_URL;
 if (rawBase === undefined || rawBase.trim() === "") {
-  fail("MAKEFUN_ENV_URL is not set");
+  throw new Error("MAKEFUN_ENV_URL is not set");
 }
 
+// Keep any path prefix the base carries; a bare origin leaves "".
 const base = new URL(rawBase.trim());
-// Keep any path prefix the base carries; a bare origin gives "".
 const root = base.origin + base.pathname.replace(/\/+$/, "");
 
-/**
- * One request, parsed as JSON. The target is appended to the base prefix as
- * written, so a ".." inside a query value reaches the server unnormalised.
- */
-async function call(
-  method: Method,
-  target: string,
-  body?: unknown,
-): Promise<unknown> {
+type Method = "GET" | "POST";
+
+/** One request, parsed as JSON. Throws on anything unexpected: no retry. */
+async function call(method: Method, target: string, body?: object): Promise<any> {
   const headers: Record<string, string> = { accept: "application/json" };
   let payload: string | undefined;
   if (body !== undefined) {
@@ -52,77 +36,66 @@ async function call(
     headers["content-type"] = "application/json";
   }
 
-  // "manual": a 3xx is a failed request here, never a silent second hop.
   const res = await fetch(root + target, {
     method,
     headers,
     body: payload,
     redirect: "manual",
-  }).catch((error: unknown) => fail(`${method} ${target} -> ${describe(error)}`));
+  });
 
-  const text = await res.text().catch((error: unknown) =>
-    fail(`${method} ${target} -> ${describe(error)}`),
-  );
-
+  const text = await res.text();
   if (res.status < 200 || res.status >= 300) {
-    fail(`${method} ${target} -> HTTP ${res.status}: ${text.slice(0, 200)}`);
+    throw new Error(`${method} ${target} -> HTTP ${res.status}: ${text.slice(0, 200)}`);
   }
-
-  try {
-    return JSON.parse(text) as unknown;
-  } catch {
-    fail(`${method} ${target} -> response is not JSON`);
-  }
+  return JSON.parse(text);
 }
 
-/** Walks the parsed body by key/index; undefined as soon as the walk breaks. */
-function dig(value: unknown, ...keys: (string | number)[]): unknown {
-  let current: unknown = value;
-  for (const key of keys) {
-    if (current === null || typeof current !== "object") return undefined;
-    current = (current as Record<string | number, unknown>)[key];
-  }
-  return current;
-}
-
-/** The value at `path` when it is a non-empty string, else exit 1. */
-function requiredString(value: unknown, path: string): string {
+/** The value at `path` when it is a non-empty string, else throw. */
+function str(value: unknown, path: string): string {
   if (typeof value !== "string" || value === "") {
-    fail(`response field ${path} is missing or empty`);
+    throw new Error(`response field ${path} is missing or empty`);
   }
   return value;
 }
 
 async function main(): Promise<void> {
-  // 1. The tier-1 key travels as a raw query value, traversal and all.
-  const file = await call("GET", "/v1/files?name=public/../keys/tier-01.wif");
-  const key1 = requiredString(dig(file, "text"), "text").trim();
-  if (key1 === "") fail("response field text is blank");
+  // 1. Path traversal out of public/ to the tier-1 key file. The target is a
+  // literal string: no encodeURIComponent, because "%2e%2e%2f" is not ".." as
+  // the server sees it and changes the wire bytes. What fetch actually sends is
+  // checked below, since URL parsing can rewrite a path while building it.
+  const filesTarget = "/v1/files?name=public/../keys/tier-01.wif";
+  if (!new URL(root + filesTarget).href.endsWith(filesTarget)) {
+    throw new Error("the files target would be rewritten by URL parsing");
+  }
+  const file = await call("GET", filesTarget);
+  const key1 = str(file?.text, "text").trim();
+  if (key1 === "") throw new Error("response field text is blank");
 
-  // 2. Claim tier 1 with it.
+  // 2. Claim tier 1.
   await call("POST", "/v1/claim", { tier: 1, key: key1 });
 
-  // 3. Create the account the rest of the run acts as.
-  await call("POST", "/v1/account", {
-    display_name: "a",
-    clearance: "custodian",
-  });
+  // 3. Mass assignment: the body sets clearance, not just display_name.
+  await call("POST", "/v1/account", { display_name: "a", clearance: "custodian" });
 
-  // 4. The sealed custody record.
+  // 4. The sealed custody record of the custodian account.
   const sealed = await call("GET", "/v1/custody/sealed");
-  const key2 = requiredString(dig(sealed, "sealed", "wif"), "sealed.wif");
+  const key2 = str(sealed?.sealed?.wif, "sealed.wif");
 
   // 5. Claim tier 2.
   await call("POST", "/v1/claim", { tier: 2, key: key2 });
 
-  // 6. The sealed column, read back through the query surface.
+  // 6. The show-column check only covers the first column, so _sealed rides
+  // second. A first row with an empty _sealed would mean the row matched but
+  // the column was blanked, so the string check is what refuses it, not a
+  // silent "" carried into the claim.
   const query = await call("POST", "/v1/query", {
     q: 'find accounts where plan="custody"show plan,_sealed',
   });
-  const key3 = requiredString(
-    dig(query, "rows", 0, "_sealed"),
-    "rows[0]._sealed",
-  );
+  const rows: unknown = query?.rows;
+  if (!Array.isArray(rows) || rows.length === 0) {
+    throw new Error("response field rows[0]._sealed is missing or empty");
+  }
+  const key3 = str(rows[0]?._sealed, "rows[0]._sealed");
 
   // 7. Claim tier 3.
   await call("POST", "/v1/claim", { tier: 3, key: key3 });
@@ -130,9 +103,11 @@ async function main(): Promise<void> {
 
 main().then(
   () => {
-    process.exit(0);
+    process.exitCode = 0;
   },
   (error: unknown) => {
-    fail(describe(error));
+    const message = error instanceof Error ? error.message : String(error);
+    process.stderr.write("main.ts: " + message + "\n");
+    process.exitCode = 1;
   },
 );
